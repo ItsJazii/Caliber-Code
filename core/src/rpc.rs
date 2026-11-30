@@ -15,7 +15,7 @@ use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::State;
 use axum::extract::{FromRequest, Request};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
@@ -44,6 +44,23 @@ where
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        // CORS controls reads, not whether a browser sends a simple POST.
+        let content_types = req.headers().get_all(header::CONTENT_TYPE);
+        let mut content_types = content_types.iter();
+        let is_json = content_types
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.contains(','))
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+        if !is_json || content_types.next().is_some() {
+            return Err((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "CaliCode RPC requires Content-Type: application/json",
+            )
+                .into_response());
+        }
+
         let bytes = Bytes::from_request(req, state).await.map_err(|err| {
             let (code, message) = if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
                 (
@@ -3506,6 +3523,33 @@ mod tests {
             .as_str()
             .expect("error message")
             .starts_with("invalid JSON"));
+    }
+
+    #[tokio::test]
+    async fn rpc_envelope_requires_one_json_content_type() {
+        let projects = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let router = test_router(test_state(
+            projects.path().to_path_buf(),
+            sessions.path().to_path_buf(),
+        ));
+        for content_types in [
+            vec![],
+            vec!["text/plain"],
+            vec!["application/json", "text/plain"],
+            vec!["application/json, application/json"],
+        ] {
+            let mut request = Request::builder().method("POST").uri("/rpc");
+            for content_type in content_types {
+                request = request.header(header::CONTENT_TYPE, content_type);
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
     }
 
     /// A body under the cap that parses as valid JSON should reach the
