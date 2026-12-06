@@ -55,7 +55,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, watch, RwLock};
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
-use tower_http::set_header::SetResponseHeaderLayer;
+use tower_http::set_header::{SetResponseHeader, SetResponseHeaderLayer};
 
 /// How long shutdown may take before the process exits regardless.
 ///
@@ -263,7 +263,7 @@ async fn main() -> anyhow::Result<()> {
         // signal for tooling — CI waited 180s on it and timed out.
         .route("/health", get(health))
         .route("/events", get(events))
-        .nest_service("/projects", ServeDir::new(projects_dir_service))
+        .nest_service("/projects", project_files_service(projects_dir_service))
         .fallback_service(
             ServeDir::new(&dist).not_found_service(ServeFile::new(dist.join("index.html"))),
         )
@@ -362,6 +362,26 @@ async fn shutdown_signal() {
     }
 }
 
+/// Project folders hold agent-written and downloaded files, but they are served
+/// on the same origin as the unauthenticated `/rpc`. Without a sandbox, any
+/// HTML or SVG in a game folder that gets opened as a page can call
+/// `terminal_run` and run commands outside the approval gate. `sandbox` gives
+/// such a document an opaque origin, so its `/rpc` call is cross-origin and
+/// CORS refuses it; images and models loaded by the editor are unaffected.
+fn project_files_service(
+    root: PathBuf,
+) -> SetResponseHeader<SetResponseHeader<ServeDir, HeaderValue>, HeaderValue> {
+    SetResponseHeader::overriding(
+        SetResponseHeader::overriding(
+            ServeDir::new(root),
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox"),
+    )
+}
+
 /// Rejects requests whose Host is not loopback.
 ///
 /// Extra names can be allowed with CALI_ALLOWED_HOSTS (comma-separated) for
@@ -454,4 +474,46 @@ async fn events(
             .interval(Duration::from_secs(15))
             .text("keepalive"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn project_files_are_served_as_sandboxed_documents() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("demo")).unwrap();
+        std::fs::write(
+            root.path().join("demo/game.html"),
+            "<script>fetch('/rpc')</script>",
+        )
+        .unwrap();
+        let app: Router = Router::new().nest_service(
+            "/projects",
+            project_files_service(root.path().to_path_buf()),
+        );
+
+        let response = app
+            .oneshot(
+                Request::get("/projects/demo/game.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_SECURITY_POLICY],
+            "sandbox"
+        );
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+    }
 }
